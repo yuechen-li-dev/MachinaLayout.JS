@@ -1,19 +1,82 @@
 import {
   type CreateDeusSnapshotOptions,
-  DeusMachinaError,
+  type DeusControlTarget,
   type DeusEvent,
+  DeusMachinaError,
   type DeusMachine,
   type DeusPathInput,
-  type DeusControlTarget,
-  type DeusStackFrame,
   type DeusSnapshot,
+  type DeusStackFrame,
   type DeusStatePath,
+  type DeusStateRow,
   type DeusStepResult,
   type DeusStepTrace,
+  type DeusTransitionRow,
   type DeusTransitionTrace,
   type UtilityJudgment,
 } from "./types";
 import { judgeUtility } from "./utility";
+
+type TransitionOwner<TBoard, TEvent extends DeusEvent> = {
+  children: Map<string, TransitionOwner<TBoard, TEvent>>;
+  rows: DeusTransitionRow<TBoard, TEvent>[];
+};
+
+type MachineIndex<TBoard, TEvent extends DeusEvent> = {
+  states: DeusMachine<TBoard, TEvent>["states"];
+  transitions: DeusMachine<TBoard, TEvent>["transitions"];
+  stateMap: Map<string, DeusStateRow<TBoard, TEvent>>;
+  owners: Map<string, TransitionOwner<TBoard, TEvent>>;
+};
+
+// Each entry has the same type parameters as its machine key.
+const machineIndexes = new WeakMap<object, unknown>();
+const emptyTransitions: readonly never[] = [];
+
+function indexMachine<TBoard, TEvent extends DeusEvent>(machine: DeusMachine<TBoard, TEvent>) {
+  const index: MachineIndex<TBoard, TEvent> = {
+    states: machine.states,
+    transitions: machine.transitions,
+    stateMap: new Map(machine.states.map((state) => [pathKey(state.path), state])),
+    owners: new Map(),
+  };
+  machine.transitions.forEach((transition) => {
+    let children = index.owners;
+    let owner: TransitionOwner<TBoard, TEvent> | undefined;
+    // State lookup uses a formatted path, but transition ownership compares exact segments.
+    for (const segment of transition.from) {
+      owner = children.get(segment);
+      if (!owner) {
+        owner = { children: new Map(), rows: [] };
+        children.set(segment, owner);
+      }
+      children = owner.children;
+    }
+    owner?.rows.push(transition);
+  });
+  machineIndexes.set(machine, index);
+}
+
+function transitionsForPath<TBoard, TEvent extends DeusEvent>(
+  owners: MachineIndex<TBoard, TEvent>["owners"],
+  path: DeusStatePath,
+): readonly DeusTransitionRow<TBoard, TEvent>[] {
+  let owner = owners.get(path[0]);
+  if (!owner) return emptyTransitions;
+  if (path.length === 1) return owner.rows;
+
+  const ancestry = [owner];
+  for (let i = 1; i < path.length; i++) {
+    owner = owner.children.get(path[i]);
+    if (!owner) break;
+    ancestry.push(owner);
+  }
+  const candidates: DeusTransitionRow<TBoard, TEvent>[] = [];
+  for (let i = ancestry.length - 1; i >= 0; i--) {
+    for (const row of ancestry[i].rows) candidates.push(row);
+  }
+  return candidates;
+}
 
 function assertValidDeusPath(path: unknown, label: string): asserts path is DeusStatePath {
   if (!Array.isArray(path) || path.length === 0) {
@@ -59,6 +122,10 @@ function finite(value: number, code: string, label: string): number {
 function pathKey(path: DeusStatePath): string {
   return formatDeusPath(path);
 }
+function validatedPathKey(path: DeusStatePath, length = path.length): string {
+  if (length === 1) return path[0];
+  return length === path.length ? path.join("/") : path.slice(0, length).join("/");
+}
 function copyPath(path: DeusStatePath): DeusStatePath {
   return [...path];
 }
@@ -89,11 +156,9 @@ function resolveTransitionTargetPath(
   return copyPath(target);
 }
 function isDeusControlTarget(target: unknown): target is DeusControlTarget {
-  return (
-    !!target &&
-    typeof target === "object" &&
-    ["goto", "push", "pop", "stay"].includes((target as { kind?: unknown }).kind as string)
-  );
+  if (!target || typeof target !== "object") return false;
+  const kind = (target as { kind?: unknown }).kind;
+  return kind === "goto" || kind === "push" || kind === "pop" || kind === "stay";
 }
 function copyControlTarget(target: DeusControlTarget): DeusControlTarget {
   if (target.kind === "pop" || target.kind === "stay") return { kind: target.kind };
@@ -117,6 +182,7 @@ function validateStack<TBoard, TEvent extends DeusEvent>(
   if (stack === undefined) return [];
   if (!Array.isArray(stack))
     throw new DeusMachinaError("DEUS_STACK_INVALID_RETURN_STATE", "stack must be an array");
+  if (stack.length === 0) return [];
   return stack.map((frame, index) => {
     if (!frame || typeof frame !== "object")
       throw new DeusMachinaError(
@@ -275,7 +341,9 @@ export function defineDeusMachine<TBoard, TEvent extends DeusEvent>(
           : t.to,
     };
   });
-  return { initial: [...machine.initial], states, transitions };
+  const defined = { initial: [...machine.initial], states, transitions };
+  indexMachine(defined);
+  return defined;
 }
 
 export function hydrateDeusSnapshot<TBoard, TEvent extends DeusEvent>(
@@ -388,12 +456,21 @@ export function stepDeusMachine<TBoard, TEvent extends DeusEvent>(
   const stateBefore = [...snapshot.state];
   assertValidDeusPath(stateBefore, "snapshot state");
   const stackBefore = validateStack(machine, snapshot.stack);
-  const stateMap = new Map(machine.states.map((s) => [pathKey(s.path), s]));
-  const orderedFrom = stateBefore.map((_, i) => stateBefore.slice(0, stateBefore.length - i));
-  const searchedTransitionPaths = orderedFrom.map((path) => copyPath(path));
-  const candidates = orderedFrom.flatMap((from) =>
-    machine.transitions.map((t) => ({ t })).filter(({ t }) => sameDeusPath(t.from, from)),
-  );
+  const index = machineIndexes.get(machine) as MachineIndex<TBoard, TEvent> | undefined;
+  const stateMap =
+    index && index.states === machine.states
+      ? index.stateMap
+      : new Map(machine.states.map((s) => [pathKey(s.path), s]));
+  const searchedTransitionPaths: DeusStatePath[] = [];
+  for (let depth = stateBefore.length; depth > 0; depth--) {
+    searchedTransitionPaths.push(stateBefore.slice(0, depth));
+  }
+  const candidates =
+    index && index.transitions === machine.transitions
+      ? transitionsForPath(index.owners, stateBefore)
+      : searchedTransitionPaths.flatMap((from) =>
+          machine.transitions.filter((t) => sameDeusPath(t.from, from)),
+        );
   const traces: DeusTransitionTrace[] = [];
   let selected:
     | {
@@ -403,7 +480,8 @@ export function stepDeusMachine<TBoard, TEvent extends DeusEvent>(
         control?: ReturnType<typeof resolveControlTarget>;
       }
     | undefined;
-  candidates.forEach(({ t }, index) => {
+  for (let index = 0; index < candidates.length; index++) {
+    const t = candidates[index];
     const eventMatches = t.event === undefined || t.event === event.type;
     let eligible = eventMatches && (t.when?.(snapshot.board, event) ?? true);
     let utility: UtilityJudgment<string> | undefined;
@@ -447,57 +525,52 @@ export function stepDeusMachine<TBoard, TEvent extends DeusEvent>(
         ? t.to(snapshot.board, event)
         : t.to
       : undefined;
-    const control = isDeusControlTarget(rawTarget)
-      ? resolveControlTarget(rawTarget, t.from, `transition ${t.key} ${rawTarget.kind} target`)
-      : undefined;
-    if (
-      rawTarget !== undefined &&
-      typeof rawTarget === "object" &&
-      rawTarget !== null &&
-      "kind" in rawTarget &&
-      !control
-    )
-      throw new DeusMachinaError(
-        "DEUS_CONTROL_TARGET_INVALID",
-        `transition ${t.key} returned an invalid control target`,
-      );
-    const to = control
-      ? control.target
-      : resolveTransitionTargetPath(
-          rawTarget as DeusPathInput | undefined,
+    let control: ReturnType<typeof resolveControlTarget> | undefined;
+    let to: DeusStatePath | undefined;
+    if (rawTarget !== undefined) {
+      if (isDeusControlTarget(rawTarget)) {
+        control = resolveControlTarget(
+          rawTarget,
           t.from,
-          `transition ${t.key} to`,
+          `transition ${t.key} ${rawTarget.kind} target`,
         );
-    if (to) {
-      assertValidDeusPath(to, `transition ${t.key} to`);
-      if (!stateMap.has(pathKey(to)))
+        to = control.target;
+      } else if (typeof rawTarget === "object" && rawTarget !== null && "kind" in rawTarget) {
         throw new DeusMachinaError(
-          control?.kind === "push"
-            ? "DEUS_PUSH_TARGET_INVALID"
-            : control?.kind === "goto"
-              ? "DEUS_GOTO_TARGET_INVALID"
-              : "UnknownDeusStatePath",
-          control?.kind === "push" || control?.kind === "goto"
-            ? `transition ${t.key} ${control.kind} target must exist`
-            : `transition ${t.key} to path must exist`,
+          "DEUS_CONTROL_TARGET_INVALID",
+          `transition ${t.key} returned an invalid control target`,
         );
+      } else {
+        to = resolveTransitionTargetPath(rawTarget, t.from, `transition ${t.key} to`);
+      }
+      if (to) {
+        assertValidDeusPath(to, `transition ${t.key} to`);
+        if (!stateMap.has(validatedPathKey(to)))
+          throw new DeusMachinaError(
+            control?.kind === "push"
+              ? "DEUS_PUSH_TARGET_INVALID"
+              : control?.kind === "goto"
+                ? "DEUS_GOTO_TARGET_INVALID"
+                : "UnknownDeusStatePath",
+            control?.kind === "push" || control?.kind === "goto"
+              ? `transition ${t.key} ${control.kind} target must exist`
+              : `transition ${t.key} to path must exist`,
+          );
+      }
     }
     const reason = typeof t.reason === "function" ? t.reason(snapshot.board, event) : t.reason;
-    const trace = {
-      key: t.key,
-      from: [...t.from],
-      ...(to ? { to } : null),
-      event: t.event,
-      eligible,
-      score: eligible ? score : 0,
-      index,
-      ...(reason !== undefined ? { reason } : null),
-      ...(utility ? { utility } : null),
-    };
+    const from = copyPath(t.from);
+    const eventType = t.event;
+    const traceScore = eligible ? score : 0;
+    const trace: DeusTransitionTrace = to
+      ? { key: t.key, from, to, event: eventType, eligible, score: traceScore, index }
+      : { key: t.key, from, event: eventType, eligible, score: traceScore, index };
+    if (reason !== undefined) trace.reason = reason;
+    if (utility) trace.utility = utility;
     traces.push(trace);
     if (eligible && (!selected || trace.score > selected.trace.score))
       selected = { trace, t, utilityKey, control };
-  });
+  }
   if (!selected)
     return {
       snapshot: {
@@ -534,12 +607,12 @@ export function stepDeusMachine<TBoard, TEvent extends DeusEvent>(
   const common = stateBefore.findIndex((v, i) => target[i] !== v);
   const prefix = common === -1 ? Math.min(stateBefore.length, target.length) : common;
   for (let i = stateBefore.length; i > prefix; i--)
-    stateMap.get(pathKey(stateBefore.slice(0, i)))?.onExit?.(snapshot.board, event);
+    stateMap.get(validatedPathKey(stateBefore, i))?.onExit?.(snapshot.board, event);
   if (selected.utilityKey)
     selected.t.utility?.find((u) => u.key === selected?.utilityKey)?.do?.(snapshot.board, event);
   selected.t.do?.(snapshot.board, event);
   for (let i = prefix + 1; i <= target.length; i++)
-    stateMap.get(pathKey(target.slice(0, i)))?.onEnter?.(snapshot.board, event);
+    stateMap.get(validatedPathKey(target, i))?.onEnter?.(snapshot.board, event);
   return {
     snapshot: {
       state: [...target],

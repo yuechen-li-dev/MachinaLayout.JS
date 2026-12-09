@@ -2,17 +2,17 @@ import { describe, expect, it } from "vitest";
 import {
   createDeusSnapshot,
   createMachinaDebugOverlayMachine,
-  defineDeusMachine,
   DeusMachinaError,
+  defineDeusMachine,
   formatDeusPath,
   formatDeusStepTrace,
   getMachinaDebugOverlayBehavior,
   isDeusAncestorPath,
   judgeUtility,
-  sameDeusPath,
-  stepDeusMachine,
   type MachinaDebugOverlayBoard,
   type MachinaDebugOverlayEvent,
+  sameDeusPath,
+  stepDeusMachine,
 } from "../../src/deus";
 
 type Board = { log: string[]; prefer?: string; previous?: string };
@@ -159,6 +159,45 @@ describe("DeusMachina M26a contract", () => {
     });
     expect(JSON.stringify(result.trace)).toContain("parent-high");
     expect(formatDeusStepTrace(result.trace)).toBe("root/a/x --go/parent-high--> root/a/y");
+  });
+
+  it("matches indexed transition owners by path segment and copies trace paths", () => {
+    const leaf = ["root", "a/b"];
+    const formattedAlias = ["root", "a", "b"];
+    const machine = defineDeusMachine<Board, Event>({
+      initial: leaf,
+      states: [{ path: leaf }],
+      transitions: [
+        { key: "alias", from: formattedAlias, score: 9 },
+        { key: "parent", from: root },
+        { key: "leaf", from: leaf, to: leaf },
+      ],
+    });
+    const snapshot = createDeusSnapshot(machine, { log: [] });
+    const result = stepDeusMachine(machine, snapshot, { type: "go" });
+    expect(result.trace.transitions.map(({ key }) => key)).toEqual(["leaf", "parent"]);
+    expect(result.trace.selectedTransition?.key).toBe("leaf");
+    expect(result.trace.selectedTransition?.from).not.toBe(machine.transitions[2].from);
+    expect(result.trace.selectedTransition?.to).not.toBe(machine.transitions[2].to);
+    expect(result.trace.searchedTransitionPaths).toEqual([leaf, root]);
+    expect(result.trace.searchedTransitionPaths?.[0]).not.toBe(result.trace.stateBefore);
+  });
+
+  it("uses replaced state and transition tables when stepping a defined machine", () => {
+    const machine = defineDeusMachine<Board, Event>({
+      initial: root,
+      states: [{ path: root }],
+      transitions: [{ key: "old", from: root }],
+    });
+    machine.states = [{ path: root }, { path: a, onEnter: (board) => board.log.push("enter") }];
+    machine.transitions = [{ key: "new", from: root, to: a }];
+
+    const result = stepDeusMachine(machine, createDeusSnapshot(machine, { log: [] }), {
+      type: "go",
+    });
+    expect(result.snapshot.state).toEqual(a);
+    expect(result.snapshot.board.log).toEqual(["enter"]);
+    expect(result.trace.transitions.map(({ key }) => key)).toEqual(["new"]);
   });
 
   it("increments steps for no selection and validates dynamic target at runtime", () => {
